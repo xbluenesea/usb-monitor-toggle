@@ -1,59 +1,40 @@
-//! Tray app that puts all monitors to sleep (Windows only).
+//! Tray app that turns external monitors on/off (Windows only).
 //!
-//! - OFF: all monitors go to power-save.
-//! - Any input wakes them; the tray then shows "ON" for 30 seconds.
-//!   Pressing ON in that window keeps the monitors awake. Otherwise they sleep again.
+//! Menu: "ON" when external monitors are off, "OFF" when they are on. Quit restores them.
 
 // GUI subsystem: no console window when launched normally.
 #![windows_subsystem = "windows"]
 
-mod support;
+mod display;
+mod state;
 
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, HWND_BROADCAST, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+    DispatchMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PM_REMOVE, PeekMessageW,
     TranslateMessage,
 };
+use windows::core::{HSTRING, w};
 
 const TOGGLE_ID: &str = "toggle";
 const QUIT_ID: &str = "quit";
-/// Time the user has to press ON after the monitors wake up.
-const ON_WINDOW: Duration = Duration::from_secs(30);
 
-const WM_SYSCOMMAND: u32 = 0x0112;
-const SC_MONITORPOWER: usize = 0xF170;
-const MONITOR_OFF: isize = 2;
-
-/// Tick of the last input event seen by Windows.
-fn last_input_tick() -> u32 {
-    let mut info = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
+fn show_error(msg: &str) {
+    state::log(&format!("ERROR: {msg}"));
     unsafe {
-        let _ = GetLastInputInfo(&mut info);
-    }
-    info.dwTime
-}
-
-/// Put every monitor into power-save mode.
-fn sleep_monitors() {
-    unsafe {
-        SendMessageW(
-            HWND_BROADCAST,
-            WM_SYSCOMMAND,
-            Some(WPARAM(SC_MONITORPOWER)),
-            Some(LPARAM(MONITOR_OFF)),
+        MessageBoxW(
+            Some(HWND::default()),
+            &HSTRING::from(msg),
+            w!("usb-monitor-toggle"),
+            MB_OK | MB_ICONERROR,
         );
     }
 }
 
 /// Tray icon from the embedded power PNG, fitted into a square 32x32 canvas.
-/// `off` = true gives a grayscale, half-transparent version (monitors are asleep).
+/// `off` = true gives a grayscale, half-transparent version (monitors are off).
 fn load_icon(off: bool) -> Icon {
     const S: u32 = 32;
     let src = image::load_from_memory_with_format(
@@ -92,14 +73,50 @@ fn load_icon(off: bool) -> Icon {
     Icon::from_rgba(rgba, S, S).expect("valid icon")
 }
 
-enum Mode {
-    /// Monitors are awake; menu offers "OFF" (sleep them).
-    Awake,
-    /// Monitors are asleep. `baseline` is the last-input tick at the moment of sleeping;
-    /// any change means the user provided input and the monitors woke up.
-    Asleep { baseline: u32 },
-    /// Woke up by input; waiting for "ON" until `deadline`.
-    Pending { deadline: Instant },
+/// Turn back on the monitors recorded in the state file and clear it.
+fn restore_saved() -> Result<(), String> {
+    let st = state::load();
+    if st.disabled.is_empty() {
+        return Ok(());
+    }
+    state::log(&format!("restore: enabling {:?}", st.disabled));
+    display::enable_keys(&st.disabled)?;
+    state::save(&state::State::default())
+}
+
+/// Turn off external monitors if on, or turn them back on if we turned them off.
+fn toggle_monitors() -> Result<(), String> {
+    let st = state::load();
+    if !st.disabled.is_empty() {
+        return restore_saved();
+    }
+    let keys = display::disable_externals()?;
+    if keys.is_empty() {
+        return Err("끌 외장 모니터를 찾지 못했습니다.".into());
+    }
+    state::save(&state::State { disabled: keys })
+}
+
+/// What the menu should show right now.
+enum Status {
+    /// We turned the monitors off. Menu offers "ON".
+    Off,
+    /// External monitors are on. Menu offers "OFF".
+    On,
+    /// No external monitors present.
+    NoExternal,
+}
+
+fn current_status() -> Result<Status, String> {
+    if !state::load().disabled.is_empty() {
+        return Ok(Status::Off);
+    }
+    let topo = display::topology()?;
+    Ok(if topo.external_active.is_empty() {
+        Status::NoExternal
+    } else {
+        Status::On
+    })
 }
 
 struct App {
@@ -107,87 +124,40 @@ struct App {
     toggle: MenuItem,
     icon_on: Icon,
     icon_off: Icon,
-    mode: Mode,
-    shown_seconds: Option<u64>,
+    last_status: Option<u8>,
 }
 
 impl App {
-    fn set_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        self.shown_seconds = None;
-        self.refresh_ui();
-    }
-
-    /// Update menu label, icon and tooltip for the current mode.
-    fn refresh_ui(&mut self) {
-        match self.mode {
-            Mode::Awake => {
-                self.toggle.set_text("OFF");
-                self.tray.set_icon(Some(self.icon_on.clone())).ok();
-                self.tray.set_tooltip(Some("모니터 ON")).ok();
+    fn refresh(&mut self) {
+        let status = match current_status() {
+            Ok(s) => s,
+            Err(e) => {
+                self.toggle.set_text("상태 확인 실패");
+                self.toggle.set_enabled(false);
+                self.tray.set_tooltip(Some(format!("오류: {e}"))).ok();
+                return;
             }
-            Mode::Asleep { .. } => {
-                self.toggle.set_text("ON");
-                self.tray.set_icon(Some(self.icon_off.clone())).ok();
-                self.tray.set_tooltip(Some("모니터 절전 중")).ok();
-            }
-            Mode::Pending { deadline } => {
-                let left = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-                    + 1;
-                self.toggle.set_text("ON");
-                self.tray.set_icon(Some(self.icon_on.clone())).ok();
-                if self.shown_seconds != Some(left) {
-                    self.tray
-                        .set_tooltip(Some(format!("{left}초 안에 ON을 누르세요")))
-                        .ok();
-                    self.shown_seconds = Some(left);
-                }
-            }
+        };
+        let (text, enabled, tooltip, icon, key) = match status {
+            Status::Off => ("ON", true, "외장 모니터: OFF", &self.icon_off, 0u8),
+            Status::On => ("OFF", true, "외장 모니터: ON", &self.icon_on, 1u8),
+            Status::NoExternal => ("외장 모니터 없음", false, "외장 모니터 없음", &self.icon_on, 2u8),
+        };
+        self.toggle.set_text(text);
+        self.toggle.set_enabled(enabled);
+        if self.last_status != Some(key) {
+            self.tray.set_tooltip(Some(tooltip)).ok();
+            self.tray.set_icon(Some(icon.clone())).ok();
+            self.last_status = Some(key);
         }
     }
 
-    fn on_menu(&mut self) {
-        match self.mode {
-            Mode::Awake => {
-                support::log("menu: OFF -> sleep");
-                sleep_monitors();
-                self.set_mode(Mode::Asleep {
-                    baseline: last_input_tick(),
-                });
-            }
-            Mode::Asleep { .. } | Mode::Pending { .. } => {
-                support::log("menu: ON -> awake");
-                self.set_mode(Mode::Awake);
-            }
+    fn on_toggle(&mut self) {
+        state::log("menu: toggle");
+        if let Err(e) = toggle_monitors() {
+            show_error(&e);
         }
-    }
-
-    /// Called every tick: detect wake-up and enforce the ON window.
-    fn tick(&mut self) {
-        match self.mode {
-            Mode::Awake => {}
-            Mode::Asleep { baseline } => {
-                if last_input_tick() != baseline {
-                    support::log("input detected: monitors awake, waiting for ON");
-                    self.set_mode(Mode::Pending {
-                        deadline: Instant::now() + ON_WINDOW,
-                    });
-                }
-            }
-            Mode::Pending { deadline } => {
-                if Instant::now() >= deadline {
-                    support::log("ON not pressed in time: sleeping again");
-                    sleep_monitors();
-                    self.set_mode(Mode::Asleep {
-                        baseline: last_input_tick(),
-                    });
-                } else {
-                    self.refresh_ui();
-                }
-            }
-        }
+        self.refresh();
     }
 }
 
@@ -202,10 +172,24 @@ fn pump_messages() {
 }
 
 fn main() {
-    support::log("startup");
-    let _ = support::ensure_autostart();
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--toggle") {
+        // Test hook: perform one toggle without the tray UI, result goes to app.log.
+        state::log("cli: --toggle");
+        if let Err(e) = toggle_monitors() {
+            state::log(&format!("cli toggle error: {e}"));
+        }
+        return;
+    }
+    state::log("startup");
 
-    let toggle = MenuItem::with_id(TOGGLE_ID, "OFF", true, None);
+    // Recover from a previous run that left monitors off, then register autostart.
+    if let Err(e) = restore_saved() {
+        show_error(&e);
+    }
+    let _ = state::ensure_autostart();
+
+    let toggle = MenuItem::with_id(TOGGLE_ID, "ON", true, None);
     let quit = MenuItem::with_id(QUIT_ID, "종료", true, None);
     let menu = Menu::new();
     menu.append_items(&[&toggle, &PredefinedMenuItem::separator(), &quit])
@@ -226,26 +210,33 @@ fn main() {
         toggle,
         icon_on,
         icon_off,
-        mode: Mode::Awake,
-        shown_seconds: None,
+        last_status: None,
     };
-    app.refresh_ui();
+    app.refresh();
 
+    let mut last_refresh = Instant::now();
     loop {
         pump_messages();
         let mut quit_requested = false;
         while let Ok(event) = MenuEvent::receiver().try_recv() {
+            state::log(&format!("menu event: {}", event.id.0));
             match event.id.0.as_str() {
-                TOGGLE_ID => app.on_menu(),
+                TOGGLE_ID => app.on_toggle(),
                 QUIT_ID => quit_requested = true,
                 _ => {}
             }
         }
         if quit_requested {
-            support::log("menu: quit");
+            state::log("menu: quit");
+            if let Err(e) = restore_saved() {
+                show_error(&e);
+            }
             break;
         }
-        app.tick();
-        std::thread::sleep(Duration::from_millis(100));
+        if last_refresh.elapsed() >= Duration::from_secs(1) {
+            app.refresh();
+            last_refresh = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(30));
     }
 }
